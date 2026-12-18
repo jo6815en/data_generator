@@ -1,232 +1,143 @@
-import numpy as np
+"""Camera and projection model using image-style global coordinates.
+
+Global axes are +X right, +Y down and +Z depth. The ground plane is XZ,
+cylinders stand at Y=0 and extend toward negative Y. Camera headings are
+angles from global +Z toward +X; positive pitch looks upward (toward -Y).
+"""
 import random
-from copy import deepcopy
 
-# -----------------------
-# Kamera-klass (3D)
-# -----------------------
+import numpy as np
+
+
+def _wrap_to_pi(angle):
+    return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
 class Camera3D:
-    def __init__(self, position, theta_xy, pitch=0.0, fov_deg=90):
-        self.c = np.array(position, dtype=float)
-        self.theta_xy = theta_xy
-        self.pitch = pitch
+    def __init__(self, position, theta_xz, pitch=0.0, fov_deg=90):
+        self.c = np.asarray(position, dtype=float)
+        self.theta_xz = float(theta_xz)
+        self.pitch = float(pitch)
 
-        # Horisontell forward/right-bas
-        forward_xy = np.array([
-            np.cos(theta_xy),
-            np.sin(theta_xy),
-            0.0,
-        ])
-
-        self.right = np.array([
-            np.sin(theta_xy),
-            -np.cos(theta_xy),
-            0.0,
-        ])
-
-        # Pitch > 0 = kameran tittar uppåt
-        self.dir = (
-            np.cos(pitch) * forward_xy
-            + np.sin(pitch) * np.array([0.0, 0.0, 1.0])
-        )
+        sin_t, cos_t = np.sin(self.theta_xz), np.cos(self.theta_xz)
+        self.right = np.array([cos_t, 0.0, -sin_t])
+        forward_xz = np.array([sin_t, 0.0, cos_t])
+        self.dir = (np.cos(self.pitch) * forward_xz
+                    + np.sin(self.pitch) * np.array([0.0, -1.0, 0.0]))
         self.dir /= np.linalg.norm(self.dir)
-
-        # Up måste också roteras så att kamerabasen förblir ortonormal
         self.up = np.cross(self.right, self.dir)
         self.up /= np.linalg.norm(self.up)
-
+        self.down = -self.up
         self.fov = np.deg2rad(fov_deg)
 
 
-# -----------------------
-# Skapa kamerapar
-# -----------------------
 def create_camera_pair(
     cylinders,
     bounds,
     seed=None,
     camera_distance=2.0,
-    angle_jitter_deg=45,
+    angle_jitter_deg=20,
     pitch_min_deg=-10.0,
     pitch_max_deg=10.0,
     pad=2.0,
     min_cam_cyl_dist=0.05,
     max_cam_cyl_dist=7.0,
-    min_visible=2,
+    min_visible=4,
     max_tries=5000,
     camera_height=1.7,
     near_tree_prob=0.4,
     near_tree_min_dist=0.05,
     near_tree_max_dist=0.5,
+    fov_min_deg=60.0,
+    fov_max_deg=100.0,
+    fov_deg=None,
 ):
+    """Sample a stereo pair in XZ, with independent headings near global +Z.
+
+    Pass ``fov_deg`` to keep a scene-wide FOV; otherwise it is sampled for
+    each pair from ``fov_min_deg`` to ``fov_max_deg``.
+    """
     if seed is not None:
         random.seed(seed)
+    if not cylinders:
+        raise ValueError("At least one cylinder is required")
+    if not (0 < fov_min_deg <= fov_max_deg < 180):
+        raise ValueError("Require 0 < fov_min_deg <= fov_max_deg < 180")
+    if fov_deg is not None and not (0 < fov_deg < 180):
+        raise ValueError("Require 0 < fov_deg < 180")
 
-    xmin, xmax, ymin, ymax = bounds
-
-    def unpack_cylinder(cyl):
+    xmin, xmax, zmin, zmax = bounds
+    unpacked = []
+    for cyl in cylinders:
         if len(cyl) == 5:
-            x, y, z, r, h = cyl
+            x, y, z, radius, height = cyl
         elif len(cyl) == 4:
-            x, y, r, h = cyl
-            z = 0.0
+            x, z, radius, height = cyl
+            y = 0.0
         else:
             raise ValueError(f"Unexpected cylinder format: {cyl}")
-        return x, y, z, r, h
+        unpacked.append((x, y, z, radius, height))
 
-    cyls = [unpack_cylinder(c) for c in cylinders]
+    def valid_camera_position(position):
+        distances = [np.hypot(position[0] - x, position[2] - z) - radius
+                     for x, y, z, radius, height in unpacked]
+        return (min(distances) >= min_cam_cyl_dist
+                and min(distances) <= max_cam_cyl_dist)
 
-    center_xy = np.array([
-        (xmin + xmax) / 2,
-        (ymin + ymax) / 2,
-    ])
+    def sample_heading():
+        """Point near global +Z with an independent random yaw per camera."""
+        return np.deg2rad(random.uniform(-angle_jitter_deg, angle_jitter_deg))
 
-    pair_center_z = camera_height
-
-    def valid_camera_distance(cam_pos):
-        for x, y, z, r, h in cyls:
-            dist_xy = np.linalg.norm(cam_pos[:2] - np.array([x, y]))
-
-            # avstånd till cylinderns yta, inte till centrum
-            surface_dist = dist_xy - r
-
-            if surface_dist < min_cam_cyl_dist:
-                return False
-
-        nearest_surface_dist = min(
-            np.linalg.norm(cam_pos[:2] - np.array([x, y])) - r
-            for x, y, z, r, h in cyls
-        )
-
-        if nearest_surface_dist > max_cam_cyl_dist:
-            return False
-
-        return True
-
-    def sample_theta(cam_pos):
-        # sikta ungefär mot cylindrarnas centroid
-        target_xy = np.array([
-            np.mean([x for (x, y, z, r, h) in cyls]),
-            np.mean([y for (x, y, z, r, h) in cyls]),
-        ])
-
-        base_angle = np.arctan2(
-            target_xy[1] - cam_pos[1],
-            target_xy[0] - cam_pos[0],
-        )
-
-        jitter = np.deg2rad(random.uniform(-angle_jitter_deg, angle_jitter_deg))
-        return base_angle + jitter
-
-    near_tree_idx = None        
     near_tree_mode = random.random() < near_tree_prob
-
+    near_tree_idx = None
     for _ in range(max_tries):
-
         if near_tree_mode:
-            # Välj en cylinder som kamerorna ska hamna nära
-            near_tree_idx = random.randrange(len(cyls))
-            tx, ty, tz, tr, th = cyls[near_tree_idx]
-
+            near_tree_idx = random.randrange(len(unpacked))
+            tx, ty, tz, radius, _ = unpacked[near_tree_idx]
             phi = random.uniform(0, 2 * np.pi)
-            surface_dist = random.uniform(
-                near_tree_min_dist,
-                near_tree_max_dist,)
-
-            # Pair center nära cylinderns yta
-            dist_from_center = tr + surface_dist
-
+            surface_dist = random.uniform(near_tree_min_dist, near_tree_max_dist)
+            distance = radius + surface_dist
             pair_center = np.array([
-                tx + dist_from_center * np.cos(phi),
-                ty + dist_from_center * np.sin(phi),
-                pair_center_z,
+                tx + distance * np.sin(phi),
+                -camera_height,
+                tz + distance * np.cos(phi),
             ])
-
-            # Baseline tangentiellt runt cylindern
-            tangent = np.array([
-                -np.sin(phi),
-                np.cos(phi),])
-
-            offset = np.array([
-                tangent[0] * camera_distance,
-                tangent[1] * camera_distance,
-                0.0,])
-
+            tangent = np.array([np.cos(phi), 0.0, -np.sin(phi)])
+            offset = tangent * camera_distance
         else:
-            # Din vanliga fria sampling
             pair_center = np.array([
                 random.uniform(xmin - pad, xmax + pad),
-                random.uniform(ymin - pad, ymax + pad),
-                pair_center_z,
+                -camera_height,
+                random.uniform(zmin - pad, zmax + pad),
             ])
-
             angle = random.uniform(0, 2 * np.pi)
-
             offset = np.array([
-                np.cos(angle) * camera_distance,
                 np.sin(angle) * camera_distance,
                 0.0,
+                np.cos(angle) * camera_distance,
             ])
 
         cam1_pos = pair_center - 0.5 * offset
         cam2_pos = pair_center + 0.5 * offset
-
-        if not valid_camera_distance(cam1_pos):
-            continue
-        if not valid_camera_distance(cam2_pos):
+        if not valid_camera_position(cam1_pos) or not valid_camera_position(cam2_pos):
             continue
 
-        if near_tree_mode:
-            # Gemensam yaw för hela kameraparet:
-            # pair center tittar mot foreground-cylindern
-            theta_pair = np.arctan2(
-                ty - pair_center[1],
-                tx - pair_center[0],
-            )
+        heading1, heading2 = sample_heading(), sample_heading()
+        # A supplied scene FOV is shared by all pairs; otherwise sample per pair.
+        pair_fov_deg = (float(fov_deg) if fov_deg is not None
+                        else random.uniform(fov_min_deg, fov_max_deg))
 
-            # Ett gemensamt litet jitter
-            theta_pair += np.deg2rad(
-                random.uniform(-angle_jitter_deg, angle_jitter_deg)
-            )
+        pitch = np.deg2rad(random.uniform(pitch_min_deg, pitch_max_deg))
+        cam1 = Camera3D(cam1_pos, heading1, pitch=pitch, fov_deg=pair_fov_deg)
+        cam2 = Camera3D(cam2_pos, heading2, pitch=pitch, fov_deg=pair_fov_deg)
+        if (len(compute_visibility(cam1, cylinders)) >= min_visible
+                and len(compute_visibility(cam2, cylinders)) >= min_visible):
+            return cam1, cam2, near_tree_idx
 
-            theta1 = theta_pair
-            theta2 = theta_pair
-
-        else:
-            # Vanliga kameror
-            theta1 = sample_theta(cam1_pos)
-            theta2 = sample_theta(cam2_pos)
-
-        pitch = np.deg2rad(
-            random.uniform(pitch_min_deg, pitch_max_deg)
-        )
-
-        cam1 = Camera3D(
-            cam1_pos,
-            theta1,
-            pitch=pitch,
-        )
-
-        cam2 = Camera3D(
-            cam2_pos,
-            theta2,
-            pitch=pitch,
-        )
-
-        proj1 = compute_visibility(cam1, cylinders)
-        proj2 = compute_visibility(cam2, cylinders)
-
-        if len(proj1) < min_visible:
-            continue
-        if len(proj2) < min_visible:
-            continue
-
-        return cam1, cam2, near_tree_idx
-    
     raise RuntimeError(
-        "Could not sample a valid camera pair. "
-        "Try lowering min_cam_cyl_dist, lowering min_visible, "
-        "increasing max_cam_cyl_dist, increasing pad, or increasing max_tries."
+        "Could not sample a valid camera pair. Try lowering min_cam_cyl_dist, "
+        "lowering min_visible, increasing max_cam_cyl_dist or pad, "
+        "or increasing max_tries."
     )
 
 
@@ -234,408 +145,201 @@ def compute_camera_pair(*args, **kwargs):
     return create_camera_pair(*args, **kwargs)
 
 
-# -----------------------
-# Projektion (pinhole)
-# -----------------------
-def project_point(cam, point):
-    p = point - cam.c
-    depth = np.dot(p, cam.dir)
+def create_camera(
+    cylinders,
+    bounds,
+    seed=None,
+    angle_jitter_deg=20,
+    pitch_min_deg=-10.0,
+    pitch_max_deg=10.0,
+    pad=2.0,
+    min_cam_cyl_dist=0.05,
+    max_cam_cyl_dist=7.0,
+    min_visible=4,
+    max_tries=5000,
+    camera_height=1.7,
+    near_tree_prob=0.4,
+    near_tree_min_dist=0.05,
+    near_tree_max_dist=0.5,
+    fov_deg=90.0,
+):
+    """Sample one world-coordinate camera that sees enough cylinders."""
+    if seed is not None:
+        random.seed(seed)
+    if not cylinders:
+        raise ValueError("At least one cylinder is required")
+    if not (0 < fov_deg < 180):
+        raise ValueError("Require 0 < fov_deg < 180")
 
+    xmin, xmax, zmin, zmax = bounds
+    unpacked = []
+    for cyl in cylinders:
+        if len(cyl) == 5:
+            x, y, z, radius, height = cyl
+        elif len(cyl) == 4:
+            x, z, radius, height = cyl
+            y = 0.0
+        else:
+            raise ValueError(f"Unexpected cylinder format: {cyl}")
+        unpacked.append((x, y, z, radius, height))
+
+    def valid_position(position):
+        distances = [np.hypot(position[0] - x, position[2] - z) - radius
+                     for x, y, z, radius, height in unpacked]
+        return (min(distances) >= min_cam_cyl_dist
+                and min(distances) <= max_cam_cyl_dist)
+
+    near_tree_mode = random.random() < near_tree_prob
+    near_tree_idx = None
+    for _ in range(max_tries):
+        if near_tree_mode:
+            near_tree_idx = random.randrange(len(unpacked))
+            tx, ty, tz, radius, _ = unpacked[near_tree_idx]
+            phi = random.uniform(0, 2 * np.pi)
+            surface_dist = random.uniform(near_tree_min_dist, near_tree_max_dist)
+            distance = radius + surface_dist
+            position = np.array([
+                tx + distance * np.sin(phi), -camera_height,
+                tz + distance * np.cos(phi),
+            ])
+        else:
+            position = np.array([
+                random.uniform(xmin - pad, xmax + pad), -camera_height,
+                random.uniform(zmin - pad, zmax + pad),
+            ])
+        if not valid_position(position):
+            continue
+
+        heading = np.deg2rad(random.uniform(-angle_jitter_deg, angle_jitter_deg))
+        pitch = np.deg2rad(random.uniform(pitch_min_deg, pitch_max_deg))
+        cam = Camera3D(position, heading, pitch=pitch, fov_deg=fov_deg)
+        if len(compute_visibility(cam, cylinders)) >= min_visible:
+            return cam, near_tree_idx
+
+    raise RuntimeError(
+        "Could not sample a valid camera. Try lowering min_cam_cyl_dist, "
+        "lowering min_visible, increasing max_cam_cyl_dist or pad, "
+        "or increasing max_tries."
+    )
+
+
+def project_point(cam, point):
+    """Project a 3D point to normalized image coordinates (u right, v up)."""
+    p = np.asarray(point, dtype=float) - cam.c
+    depth = np.dot(p, cam.dir)
     if depth <= 0:
         return None
-
-    u = np.dot(p, cam.right) / depth
-    v = np.dot(p, cam.up) / depth
-    return np.array([u, v]), depth
+    return np.array([np.dot(p, cam.right) / depth,
+                     np.dot(p, cam.up) / depth]), depth
 
 
-# -----------------------
-# Projektion av cylinder
-# -----------------------
 def project_cylinder(cam, cylinder):
+    """Project a vertical cylinder represented in the global XZ ground plane."""
     if len(cylinder) == 5:
-        x, y, z, r, h = cylinder
+        x, y, z, radius, height = cylinder
+    elif len(cylinder) == 4:
+        x, z, radius, height = cylinder
+        y = 0.0
     else:
-        x, y, r, h = cylinder
-        z = 0.0
+        raise ValueError(f"Unexpected cylinder format: {cylinder}")
 
-    center_xy = np.array([x, y], dtype=float)
-    rel_xy = center_xy - cam.c[:2]
-    d = np.linalg.norm(rel_xy)
-
-    # Kamera inuti cylindern
-    if d <= r + 1e-6:
+    rel_xz = np.array([x - cam.c[0], z - cam.c[2]], dtype=float)
+    distance = np.linalg.norm(rel_xz)
+    if distance <= radius + 1e-6:
         return None
 
-    # --------------------------------------------------
-    # Horisontell utbredning
-    # --------------------------------------------------
-
-    # Absolut bearing till cylindercentrum
-    bearing = np.arctan2(rel_xy[1], rel_xy[0])
-
-    # Bearing relativt kamerans yaw
-    beta = np.arctan2(
-        np.sin(bearing - cam.theta_xy),
-        np.cos(bearing - cam.theta_xy),
-    )
-
-    # Exakt angular half-width för en cirkel
-    alpha = np.arcsin(np.clip(r / d, 0.0, 1.0))
-
-    angle_left = beta - alpha
-    angle_right = beta + alpha
-
-    # För pinhole-projektionen gäller u = tan(angle)
-    #
-    # Om kanten passerar ±90° blir tan instabil.
-    # Sätt då mycket stort värde; renderern klipper senare mot FOV.
+    bearing = np.arctan2(rel_xz[0], rel_xz[1])
+    beta = _wrap_to_pi(bearing - cam.theta_xz)
+    alpha = np.arcsin(np.clip(radius / distance, 0.0, 1.0))
     eps = 1e-4
-
-    angle_left = np.clip(
-        angle_left,
-        -np.pi / 2 + eps,
-        np.pi / 2 - eps,
-    )
-    angle_right = np.clip(
-        angle_right,
-        -np.pi / 2 + eps,
-        np.pi / 2 - eps,
-    )
-
-    u_min = np.tan(angle_left)
-    u_max = np.tan(angle_right)
-
-    if u_min > u_max:
-        u_min, u_max = u_max, u_min
-
-    # --------------------------------------------------
-    # Vertikal utbredning
-    # --------------------------------------------------
-    #
-    # Använd cylindercentrumets riktning för bottom/top.
-    # Detta är stabilare i närfältet än att kräva att alla
-    # fyra tangent-hörnpunkter ligger framför kameran.
-    # --------------------------------------------------
+    u_min = np.tan(np.clip(beta - alpha, -np.pi / 2 + eps, np.pi / 2 - eps))
+    u_max = np.tan(np.clip(beta + alpha, -np.pi / 2 + eps, np.pi / 2 - eps))
+    u_min, u_max = sorted((u_min, u_max))
 
     bottom = np.array([x, y, z], dtype=float)
-    top = np.array([x, y, z + h], dtype=float)
-
+    top = np.array([x, y - height, z], dtype=float)
     res_bottom = project_point(cam, bottom)
     res_top = project_point(cam, top)
-
-    # Om centrumlinjen ligger helt bakom kameran är
-    # cylindern inte användbar.
     if res_bottom is None and res_top is None:
         return None
 
-    vs = []
-
-    if res_bottom is not None:
-        vs.append(res_bottom[0][1])
-
-    if res_top is not None:
-        vs.append(res_top[0][1])
-
-    # Om bara ena änden är framför kameran låter vi cylindern
-    # fortsätta långt utanför bilden åt andra hållet.
-    LARGE_V = 1e4
-
-    if res_bottom is None:
-        v_min = -LARGE_V
-        v_max = max(vs)
-    elif res_top is None:
-        v_min = min(vs)
-        v_max = LARGE_V
-    else:
-        v_min = min(vs)
-        v_max = max(vs)
-
-    # Vision-depth förblir radialt XY-avstånd
-    d_radial = d
-
-    return u_min, u_max, v_min, v_max, d_radial
+    vs = [r[0][1] for r in (res_bottom, res_top) if r is not None]
+    large = 1e4
+    v_min = -large if res_top is None else min(vs)
+    v_max = large if res_bottom is None else max(vs)
+    return u_min, u_max, v_min, v_max, distance
 
 
-# -----------------------
-# Synlighet / projection per kamera
-# -----------------------
-def compute_visibility(cam, cylinders, fov_u=1.0, fov_v=1.0):
+def compute_visibility(cam, cylinders, fov_u=None, fov_v=None):
+    if fov_u is None:
+        fov_u = np.tan(cam.fov / 2)
+    if fov_v is None:
+        fov_v = np.tan(cam.fov / 2)
     projections = []
-
-    for i, cyl in enumerate(cylinders):
-        res = project_cylinder(cam, cyl)
-
-        if res is None:
+    for idx, cylinder in enumerate(cylinders):
+        result = project_cylinder(cam, cylinder)
+        if result is None:
             continue
-
-        u_min, u_max, v_min, v_max, d = res
-
-        # Cylindern är synlig om dess projicerade rektangel
-        # överlappar bildens FOV.
-        if (
-            u_max < -fov_u
-            or u_min > fov_u
-            or v_max < -fov_v
-            or v_min > fov_v
-        ):
+        u_min, u_max, v_min, v_max, depth = result
+        if (u_max < -fov_u or u_min > fov_u
+                or v_max < -fov_v or v_min > fov_v):
             continue
-
-        projections.append(
-            (i, u_min, u_max, v_min, v_max, d)
-        )
-
+        projections.append((idx, u_min, u_max, v_min, v_max, depth))
     return projections
 
+
 def compute_projections(cam1, cam2, cylinders):
-    proj1 = compute_visibility(cam1, cylinders)
-    proj2 = compute_visibility(cam2, cylinders)
-    return proj1, proj2
+    return compute_visibility(cam1, cylinders), compute_visibility(cam2, cylinders)
 
 
 def in_fov(cam, point):
-    p = point - cam.c
-    p_norm = np.linalg.norm(p)
-
-    if p_norm < 1e-6:
+    p = np.asarray(point, dtype=float) - cam.c
+    norm = np.linalg.norm(p)
+    if norm < 1e-6:
         return False
-
-    cos_angle = np.dot(p, cam.dir) / p_norm
-    angle = np.arccos(np.clip(cos_angle, -1, 1))
-
+    angle = np.arccos(np.clip(np.dot(p, cam.dir) / norm, -1.0, 1.0))
     return angle < cam.fov / 2
 
 
-# ---------------------------
-# Flytta allt till kamera 1
-# ---------------------------
 def get_relative_pose(cam1_n, cam2_n):
-    """
-    Returnerar cam2:s pose relativt cam1.
-
-    Antagande:
-      cam1_n och cam2_n är redan uttryckta i cam1:s koordinatsystem.
-
-    Return:
-      - cam2_in_cam1: cam2:s center och orientering i cam1-ramen
-      - R_cam1_to_cam2, t_cam1_to_cam2: extrinsic som mappar en punkt i cam1-ramen till cam2-ramen
-        p_cam2 = R_cam1_to_cam2 @ p_cam1 + t_cam1_to_cam2
-    """
-
-    r2 = cam2_n.right / np.linalg.norm(cam2_n.right)
-    d2 = cam2_n.dir / np.linalg.norm(cam2_n.dir)
-    u2 = cam2_n.up / np.linalg.norm(cam2_n.up)
-
-    # cam2:s lokala bas uttryckt i cam1-ramen
-    R_cam2_in_cam1 = np.column_stack([r2, d2, u2])
-
-    # Transformation från cam1-ram till cam2-ram
-    # p_cam2 = R @ p_cam1 + t
-    R_cam1_to_cam2 = R_cam2_in_cam1.T
-    t_cam1_to_cam2 = -R_cam1_to_cam2 @ cam2_n.c
-
-    relative_pose = {
+    """Return camera 2 pose and extrinsics in camera-1 coordinates."""
+    basis2 = np.column_stack([cam2_n.right, -cam2_n.up, cam2_n.dir])
+    rotation = basis2.T
+    translation = -rotation @ cam2_n.c
+    return {
         "cam2_in_cam1": {
-            "c": cam2_n.c.copy(),
-            "dir": cam2_n.dir.copy(),
-            "up": cam2_n.up.copy(),
-            "right": cam2_n.right.copy(),
-            "theta_xy": cam2_n.theta_xy,
+            "c": cam2_n.c.copy(), "dir": cam2_n.dir.copy(),
+            "up": cam2_n.up.copy(), "right": cam2_n.right.copy(),
+            "theta_xz": cam2_n.theta_xz,
         },
-        "R_cam1_to_cam2": R_cam1_to_cam2,
-        "t_cam1_to_cam2": t_cam1_to_cam2,
+        "R_cam1_to_cam2": rotation,
+        "t_cam1_to_cam2": translation,
     }
 
-    return relative_pose
 
 def transform_scene_to_cam1(cam1, cam2, cylinders):
-    # Cam1:s yaw i world-frame
-    theta = cam1.theta_xy
+    """Rotate/translate a world scene so Cam1 is at XZ origin facing +Z."""
+    theta = cam1.theta_xz
+    sin_t, cos_t = np.sin(theta), np.cos(theta)
 
-    c = np.cos(theta)
-    s = np.sin(theta)
+    def transform_xz(x, z):
+        dx, dz = x - cam1.c[0], z - cam1.c[2]
+        return cos_t * dx - sin_t * dz, sin_t * dx + cos_t * dz
 
-    # World XY -> cam1-normaliserad XY
-    R = np.array([
-        [ c,  s],
-        [-s,  c],
-    ])
+    cam1_t = Camera3D([0.0, cam1.c[1], 0.0], 0.0,
+                      pitch=cam1.pitch, fov_deg=np.rad2deg(cam1.fov))
+    cam2_x, cam2_z = transform_xz(cam2.c[0], cam2.c[2])
+    heading2 = _wrap_to_pi(cam2.theta_xz - theta)
+    cam2_t = Camera3D([cam2_x, cam2.c[1], cam2_z], heading2,
+                      pitch=cam2.pitch, fov_deg=np.rad2deg(cam2.fov))
 
-    def transform_xy(xy):
-        return R @ (np.asarray(xy, dtype=float) - cam1.c[:2])
-
-    # -----------------------
-    # Cameras
-    # -----------------------
-    cam1_t = deepcopy(cam1)
-    cam2_t = deepcopy(cam2)
-
-    cam1_t.c = np.array([0.0, 0.0, cam1.c[2]])
-
-    cam2_xy = transform_xy(cam2.c[:2])
-    cam2_t.c = np.array([
-        cam2_xy[0],
-        cam2_xy[1],
-        cam2.c[2],
-    ])
-
-    # Cam1 yaw = 0 i den normaliserade ramen
-    cam1_t.theta_xy = 0.0
-    cam2_t.theta_xy = (
-        cam2.theta_xy - cam1.theta_xy
-    )
-
-    # Wrap yaw
-    cam2_t.theta_xy = (
-        cam2_t.theta_xy + np.pi
-    ) % (2 * np.pi) - np.pi
-
-    # Återskapa camera bases från yaw + pitch
-    cam1_t = Camera3D(
-        cam1_t.c,
-        cam1_t.theta_xy,
-        pitch=cam1.pitch,
-        fov_deg=np.rad2deg(cam1.fov),
-    )
-
-    cam2_t = Camera3D(
-        cam2_t.c,
-        cam2_t.theta_xy,
-        pitch=cam2.pitch,
-        fov_deg=np.rad2deg(cam2.fov),
-    )
-
-    # -----------------------
-    # Cylinders
-    # -----------------------
-    cylinders_t = []
-
-    for cyl in cylinders:
-        if len(cyl) == 5:
-            x, y, z, r, h = cyl
+    transformed = []
+    for cylinder in cylinders:
+        if len(cylinder) == 5:
+            x, y, z, radius, height = cylinder
         else:
-            x, y, r, h = cyl
-            z = 0.0
-
-        xy = transform_xy([x, y])
-
-        cylinders_t.append((
-            xy[0],
-            xy[1],
-            z,
-            r,
-            h,
-        ))
-
-    return cam1_t, cam2_t, cylinders_t
-
-
-def debug_exact_geometry(cam1, cam2, cylinders):
-    def world_to_camera_xy(cam, p):
-        rel = p - cam.c
-
-        # Camera coordinates:
-        # x = right, y = forward
-        return np.array([
-            np.dot(rel, cam.right),
-            np.dot(rel, cam.dir),
-        ])
-
-    A, B = [], []
-
-    for cyl in cylinders:
-        if len(cyl) == 5:
-            x, y, z, r, h = cyl
-        else:
-            x, y, r, h = cyl
-            z = 0.0
-
-        # Använd cylindercentrum på markplanet.
-        p = np.array([x, y, z], dtype=float)
-
-        A.append(world_to_camera_xy(cam1, p))
-        B.append(world_to_camera_xy(cam2, p))
-
-    A = np.asarray(A)
-    B = np.asarray(B)
-
-    # Relativ 2D-rotation direkt från kamerornas baser
-    R = np.array([
-        [
-            np.dot(cam2.right, cam1.right),
-            np.dot(cam2.right, cam1.dir),
-        ],
-        [
-            np.dot(cam2.dir, cam1.right),
-            np.dot(cam2.dir, cam1.dir),
-        ],
-    ])
-
-    # Cam1-origin uttryckt i cam2-koordinater
-    delta = cam1.c - cam2.c
-
-    t = np.array([
-        np.dot(delta, cam2.right),
-        np.dot(delta, cam2.dir),
-    ])
-
-    B_pred = A @ R.T + t
-    e = np.linalg.norm(B_pred - B, axis=1)
-
-    print("EXACT CAMERA-COORDINATE GEOMETRY")
-    print("-" * 50)
-    print(f"Mean:   {e.mean():.8f} m")
-    print(f"Median: {np.median(e):.8f} m")
-    print(f"Max:    {e.max():.8f} m")
-
-
-def debug_vision_geometry(cam, cylinders, vision, fov_degrees=90.0):
-    N = vision.shape[0]
-    fov = np.deg2rad(fov_degrees)
-
-    # Samma bin-centers som modellen senare använder
-    theta_rel = np.linspace(
-        -0.5 * fov,
-        0.5 * fov,
-        N,
-    )
-
-    theta = theta_rel + cam.theta_xy
-    errors = []
-
-    for b in np.where(vision[:, 0] > 0.5)[0]:
-        cid = int(round(vision[b, 3]))
-        if cid < 0:
-            continue
-
-        cyl = cylinders[cid]
-        x, y = cyl[0], cyl[1]
-
-        # Exakt cylindercentrum relativt kameran i top-down XY
-        exact = np.array([
-            x - cam.c[0],
-            y - cam.c[1],
-        ])
-
-        d = vision[b, 2]
-
-        # Vision-representationens rekonstruerade punkt
-        pred = np.array([
-            d * np.cos(theta[b]),
-            d * np.sin(theta[b]),
-        ])
-
-        errors.append(np.linalg.norm(pred - exact))
-
-    errors = np.asarray(errors)
-
-    print("VISION -> EXACT CYLINDER GEOMETRY")
-    print("-" * 50)
-    print(f"N:      {len(errors)}")
-    print(f"Mean:   {errors.mean():.6f} m")
-    print(f"Median: {np.median(errors):.6f} m")
-    print(f"Max:    {errors.max():.6f} m")
-
-    return errors
-
-
+            x, z, radius, height = cylinder
+            y = 0.0
+        x_t, z_t = transform_xz(x, z)
+        transformed.append((x_t, y, z_t, radius, height))
+    return cam1_t, cam2_t, transformed

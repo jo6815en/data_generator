@@ -95,7 +95,7 @@ def make_bark_texture(height, width, base_color, seed):
 
 def make_ground_background(
     image_size, cam, fov_u=1.0, fov_v=1.0,
-    seed=None, ground_z=0.0,
+    seed=None, ground_y=0.0,
 ):
     width, height = image_size
     rng = np.random.default_rng(seed)
@@ -172,8 +172,8 @@ def make_ground_background(
 
     img = sky.copy()
 
-    # Only downward rays hit the ground.
-    ground_mask = rays[..., 2] < -1e-8
+    # +Y points down, so only rays with positive Y hit the ground plane.
+    ground_mask = rays[..., 1] > 1e-8
 
     if not np.any(ground_mask):
         return np.clip(img, 0, 255).astype(np.uint8)
@@ -181,26 +181,26 @@ def make_ground_background(
     # --------------------------------------------------
     # Ray / ground-plane intersections
     # --------------------------------------------------
-    ray_z = rays[..., 2]
+    ray_y = rays[..., 1]
 
-    t = np.zeros_like(ray_z)
+    t = np.zeros_like(ray_y)
     t[ground_mask] = (
-        (ground_z - cam.c[2])
-        / ray_z[ground_mask]
+        (ground_y - cam.c[1])
+        / ray_y[ground_mask]
     )
 
     ground_mask &= t > 0
 
-    # World-space coordinates for every pixel.
+    # World-space XZ coordinates for every pixel.
     X = cam.c[0] + t * rays[..., 0]
-    Y = cam.c[1] + t * rays[..., 1]
+    Z = cam.c[2] + t * rays[..., 2]
 
     # --------------------------------------------------
     # Procedural world-space texture
     # --------------------------------------------------
-    q0 = np.cos(angles[0]) * X + np.sin(angles[0]) * Y
-    q1 = np.cos(angles[1]) * X + np.sin(angles[1]) * Y
-    q2 = np.cos(angles[2]) * X + np.sin(angles[2]) * Y
+    q0 = np.cos(angles[0]) * X + np.sin(angles[0]) * Z
+    q1 = np.cos(angles[1]) * X + np.sin(angles[1]) * Z
+    q2 = np.cos(angles[2]) * X + np.sin(angles[2]) * Z
 
     texture = (
         0.35 * np.sin(q0 / scales[0] + phases[0])
@@ -208,12 +208,12 @@ def make_ground_background(
         + 0.20 * np.sin(q2 / scales[2] + phases[2])
         + 0.15
         * np.sin(X / (scales[1] * 1.7) + phases[0])
-        * np.cos(Y / (scales[1] * 1.3) + phases[1])
+        * np.cos(Z / (scales[1] * 1.3) + phases[1])
     )
 
     texture += 0.12 * (
-        np.sin(7.13 * X + 3.71 * Y + phases[0])
-        * np.sin(2.31 * X - 5.17 * Y + phases[1])
+        np.sin(7.13 * X + 3.71 * Z + phases[0])
+        * np.sin(2.31 * X - 5.17 * Z + phases[1])
     )
 
     # --------------------------------------------------
@@ -234,7 +234,7 @@ def make_ground_background(
     # --------------------------------------------------
     distance = np.sqrt(
         (X - cam.c[0]) ** 2
-        + (Y - cam.c[1]) ** 2
+        + (Z - cam.c[2]) ** 2
     )
 
     haze = 0.65 * (
@@ -246,7 +246,7 @@ def make_ground_background(
         + haze[..., None] * haze_color[None, None, :]
     )
 
-    # Copy ground only to pixels whose rays hit z=0.
+    # Copy ground only to pixels whose rays hit the configured Y plane.
     img[ground_mask] = ground[ground_mask]
 
     return np.clip(img, 0, 255).astype(np.uint8)
@@ -274,7 +274,7 @@ def render_camera_image(
             fov_u=fov_u,
             fov_v=fov_v,
             seed=background_seed,
-            ground_z=0.0,
+            ground_y=0.0,
         )
     elif background is None:
         img = _load_random_background(image_size)

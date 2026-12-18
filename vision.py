@@ -1,130 +1,64 @@
-import numpy as np
+"""Angular vision matrices using camera-local bearings.
+
+Local +Z points forward and local +X points right. Angles are measured from
+camera-forward +Z toward +X. Matrix columns are occupancy, cylinder radius,
+radial XZ depth and cylinder ID.
+"""
 import math
 
-# -----------------------
-# Bygg vision matrix
-# -----------------------
-
-def unpack_cylinder(cyl):
-    if len(cyl) == 4:
-        x, y, r, h = cyl
-        return x, y, r, h
-
-    if len(cyl) == 5:
-        x, y, z, r, h = cyl
-        return x, y, r, h
-
-    raise ValueError(f"Unexpected cylinder format with len={len(cyl)}: {cyl}")
+import numpy as np
 
 
 def _wrap_to_pi(angle):
     return (angle + math.pi) % (2 * math.pi) - math.pi
 
 
-def image_u_to_polar_theta(u, camera_theta_xy):
-    """
-    Gör om bildkoordinaten u till standardpolär vinkel i XY-planet.
-
-    Positiv u ligger åt kamerans höger, alltså medurs från kamerans
-    framåtriktning. Därför subtraheras bildvinkeln från camera_theta_xy.
-    """
-    return camera_theta_xy - math.atan(u)
+def image_u_to_polar_theta(u, camera_theta_xz):
+    """Map image u (positive right) to global angle from +Z toward +X."""
+    return camera_theta_xz + math.atan(u)
 
 
 def angle_to_bin(theta, num_bins=128, fov_degrees=90.0, theta_center=0.0):
     fov = math.radians(fov_degrees)
     theta_rel = _wrap_to_pi(theta - theta_center)
-    theta_min = -0.5 * fov
-    theta_max = 0.5 * fov
-
-    if theta_rel < theta_min or theta_rel >= theta_max:
+    if theta_rel < -0.5 * fov or theta_rel >= 0.5 * fov:
         return None
-
-    bin_size = fov / num_bins
-    return int((theta_rel - theta_min) / bin_size)
+    return int((theta_rel + 0.5 * fov) / (fov / num_bins))
 
 
-def build_vision_matrix(
-    projections,
-    cylinders,
-    num_bins=32,
-    fov_degrees=90.0,
-    cam=None,
-):
+def build_vision_matrix(projections, cylinders, num_bins=32,
+                        fov_degrees=90.0, cam=None):
+    """Build bins in the camera-local frame, with forward along local +Z.
+
+    Cylinder ground-center points are transformed into camera right/forward
+    coordinates; local bearing is measured from +Z toward +X.
     """
-    projections: [(idx, u_min, u_max, v_min, v_max, d)]
-    cylinders: [(x, y, r, h)] eller [(x, y, z, r, h)]
-    camera_theta_xy:
-        Om satt tolkas bin-axeln som standardpolär theta i scenens XY-plan:
-        p_xy = cam.c_xy + d * (cos(theta), sin(theta)).
-        Om None behålls den gamla relativa bildvinkeln atan(u).
-
-    Returns:
-        mat[:, 0] = occupancy
-        mat[:, 1] = radius
-        mat[:, 2] = depth
-        mat[:, 3] = cylinder_id
-    """
-
+    if cam is None:
+        raise ValueError("cam is required for camera-local bearing bins")
     mat = np.zeros((num_bins, 4), dtype=np.float32)
     mat[:, 3] = -1
 
-    for (idx, u0, u1, v_min, v_max, d) in projections:
-        x, y, r, h = unpack_cylinder(cylinders[idx])
-
-        # Exakt riktning från kameran till cylindercentrum
-        dx = x - cam.c[0]
-        dy = y - cam.c[1]
-
-        theta = math.atan2(dy, dx)
-        theta_center = cam.theta_xy
-
-        b = angle_to_bin(
-            theta,
-            num_bins=num_bins,
-            fov_degrees=fov_degrees,
-            theta_center=theta_center,
-        )
-
-        if b is None:
+    for idx, u_min, u_max, v_min, v_max, depth in projections:
+        cyl = cylinders[idx]
+        if len(cyl) == 5:
+            x, y, z, radius, _ = cyl
+        else:
+            x, z, radius, _ = cyl
+            y = 0.0
+        delta = np.asarray([x, y, z], dtype=float) - cam.c
+        local_x = float(np.dot(delta, cam.right))
+        local_z = float(np.dot(delta, cam.dir))
+        theta_local = math.atan2(local_x, local_z)
+        bin_id = angle_to_bin(theta_local, num_bins, fov_degrees, 0.0)
+        if bin_id is None:
             continue
-
-        if mat[b, 0] == 0 or d < mat[b, 2]:
-            mat[b, 0] = 1.0
-            mat[b, 1] = r
-            mat[b, 2] = d
-            mat[b, 3] = idx
-
+        if mat[bin_id, 0] == 0 or depth < mat[bin_id, 2]:
+            mat[bin_id] = (1.0, radius, depth, idx)
     return mat
 
 
-# -----------------------
-# Convenience
-# -----------------------
-
-def build_vision_pair(
-    proj1,
-    proj2,
-    cylinders,
-    num_bins=32,
-    fov_degrees=90.0,
-    cam1=None,
-    cam2=None,
-):
-    mat1 = build_vision_matrix(
-        proj1,
-        cylinders,
-        num_bins=num_bins,
-        fov_degrees=fov_degrees,
-        cam=cam1,
-    )
-
-    mat2 = build_vision_matrix(
-        proj2,
-        cylinders,
-        num_bins=num_bins,
-        fov_degrees=fov_degrees,
-        cam=cam2,
-    )
-
-    return mat1, mat2 
+def build_vision_pair(proj1, proj2, cylinders, num_bins=32,
+                      fov_degrees=90.0, cam1=None, cam2=None):
+    mat1 = build_vision_matrix(proj1, cylinders, num_bins, fov_degrees, cam1)
+    mat2 = build_vision_matrix(proj2, cylinders, num_bins, fov_degrees, cam2)
+    return mat1, mat2
