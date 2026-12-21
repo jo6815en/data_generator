@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from camera_model import compute_visibility, create_camera
+from camera_model import Camera3D, compute_visibility, create_camera
 from cylinder_generator import generate_cylinders
 from render import random_bark_color, render_camera_image
 from visibility_labels import visible_projections
@@ -62,6 +62,7 @@ def generate_scene_data(
     max_images=20,
     min_pixels=1,
     min_fraction=0.0,
+    min_visible_cylinders=2,
     cylinder_settings=None,
     camera_settings=None,
 ):
@@ -70,6 +71,8 @@ def generate_scene_data(
         raise ValueError("Require 1 <= min_images <= max_images")
     if min_pixels < 1 or not 0 <= min_fraction <= 1:
         raise ValueError("Require min_pixels >= 1 and 0 <= min_fraction <= 1")
+    if min_visible_cylinders < 1:
+        raise ValueError("Require min_visible_cylinders >= 1")
 
     random.seed(seed)
     np.random.seed(seed)
@@ -109,6 +112,7 @@ def generate_scene_data(
             num_images=num_images,
             num_bins=NUM_BINS,
             min_visible_pixels=min_pixels, min_visible_fraction=min_fraction,
+            min_visible_cylinders=min_visible_cylinders,
             visibility_method="renderer_rectangle_id_map_v1",
             visible_fraction_denominator="clipped projected rectangle pixels",
             vision_columns=["occupancy", "radius", "radial_xz_depth", "cylinder_id"],
@@ -122,23 +126,61 @@ def generate_scene_data(
         images=[],
     )
 
+    position_jitter = float(cam_cfg.get("camera_position_jitter", 1.0))
+    heading_jitter = float(cam_cfg.get("camera_heading_jitter_deg", 4.0))
+    pitch_jitter = float(cam_cfg.get("camera_pitch_jitter_deg", 2.0))
     camera_cfg_for_scene = {
         key: value for key, value in cam_cfg.items()
-        if key not in ("fov_min_deg", "fov_max_deg")
+        if key not in ("fov_min_deg", "fov_max_deg",
+                       "camera_position_jitter", "camera_heading_jitter_deg",
+                       "camera_pitch_jitter_deg")
     }
     camera_cfg_for_scene["fov_deg"] = scene_fov_deg
     fov_u = fov_v = float(np.tan(np.deg2rad(scene_fov_deg) / 2))
+    anchor_cam = None
+    anchor_near_tree_idx = None
     for image_id in range(num_images):
-        cam, near_tree_idx = create_camera(
-            cylinders, bounds, **camera_cfg_for_scene)
-        projections = compute_visibility(cam, cylinders)
+        for attempt in range(5000):
+            if anchor_cam is None:
+                cam, near_tree_idx = create_camera(
+                    cylinders, bounds, **camera_cfg_for_scene)
+            else:
+                position = anchor_cam.c.copy()
+                position[0] += random.uniform(-position_jitter, position_jitter)
+                position[2] += random.uniform(-position_jitter, position_jitter)
+                heading = anchor_cam.theta_xz + np.deg2rad(
+                    random.uniform(-heading_jitter, heading_jitter))
+                pitch = anchor_cam.pitch + np.deg2rad(
+                    random.uniform(-pitch_jitter, pitch_jitter))
+                cam = Camera3D(position, heading, pitch=pitch,
+                               fov_deg=scene_fov_deg)
+                near_tree_idx = anchor_near_tree_idx
+                distances = [np.hypot(position[0] - x, position[2] - z) - radius
+                             for x, y, z, radius, height in cylinders]
+                if (min(distances) < camera_cfg_for_scene["min_cam_cyl_dist"]
+                        or min(distances) > camera_cfg_for_scene["max_cam_cyl_dist"]):
+                    continue
+            projections = compute_visibility(cam, cylinders)
+            kept, visibility, _ = visible_projections(
+                projections, len(cylinders), image_size=IMAGE_SIZE,
+                fov_u=fov_u, fov_v=fov_v,
+                min_pixels=min_pixels, min_fraction=min_fraction)
+            if len(kept) >= min_visible_cylinders:
+                break
+        else:
+            raise RuntimeError(
+                f"Could not sample a camera with {min_visible_cylinders} "
+                "visible cylinders. Adjust camera/FOV settings or lower "
+                "min_visible_cylinders."
+            )
+
+        if anchor_cam is None:
+            anchor_cam = cam
+            anchor_near_tree_idx = near_tree_idx
+
         vision_all = build_vision_matrix(
             projections, cylinders, num_bins=NUM_BINS,
             fov_degrees=scene_fov_deg, cam=cam)
-        kept, visibility, _ = visible_projections(
-            projections, len(cylinders), image_size=IMAGE_SIZE,
-            fov_u=fov_u, fov_v=fov_v,
-            min_pixels=min_pixels, min_fraction=min_fraction)
         visible_ids = {p[0] for p in kept}
         filtered = [p for p in projections if p[0] in visible_ids]
         vision = build_vision_matrix(
